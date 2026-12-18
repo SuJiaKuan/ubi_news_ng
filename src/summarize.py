@@ -47,6 +47,27 @@ Output format (must conform to this JSON schema):
 """
 
 
+GROUPING_SYSTEM_PROMPT = """\
+You are a news editing assistant for UBI Taiwan. You receive today's numbered list of news items \
+(each with a Traditional Chinese title and summary) and cluster the ones that cover the same topic, \
+so colleagues can skim the daily digest more easily.
+
+Rules:
+1. Group items only when they report the same event, program, policy or story (for example, several \
+outlets covering the same pilot, or follow-ups on the same announcement). Do not group items merely \
+because they are all about UBI or basic income, or share a country or a broad theme.
+2. An item with no real counterpart is its own group of one. When unsure, keep items separate.
+3. Every item index must appear in exactly one group. Do not invent indices.
+4. Within a group, list the index of the most informative and complete item first.
+5. topic_zh is a short noun phrase in Taiwanese Traditional Chinese (at most 20 characters) naming the \
+shared topic. For a group of one, use that item's own topic.
+6. Output pure JSON only — no markdown code fence, no surrounding explanation text.
+
+Output format:
+{"groups": [{"topic_zh": "...", "indices": [0, 3]}, {"topic_zh": "...", "indices": [1]}]}
+"""
+
+
 def _build_user_prompt(title: str, raw_summary: str, source_name: str) -> str:
     clean_summary = re.sub(r"<[^>]+>", " ", raw_summary or "").strip()
     clean_summary = re.sub(r"\s+", " ", clean_summary)
@@ -80,6 +101,44 @@ def safe_parse_json(text: str) -> dict[str, Any] | None:
     return data
 
 
+def _build_grouping_prompt(entries: list[tuple[str, str]]) -> str:
+    lines = [f"[{i}] {title}\n    {summary}" for i, (title, summary) in enumerate(entries)]
+    return "News items:\n" + "\n".join(lines) + "\n"
+
+
+def normalize_group_plan(data: Any, item_count: int) -> list[tuple[str, list[int]]] | None:
+    """Validate the LLM's grouping answer and turn it into [(topic_zh, [item indices])].
+
+    Lenient on purpose: invalid or repeated indices are dropped (first occurrence wins) and items
+    the model forgot become groups of their own, so a sloppy answer still yields a usable plan.
+    Returns None only when the answer has no usable structure at all. Groups are ordered by the
+    smallest index they contain, which keeps the digest in its original order."""
+    if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
+        return None
+
+    used: set[int] = set()
+    plan: list[tuple[str, list[int]]] = []
+    for group in data["groups"]:
+        if not isinstance(group, dict) or not isinstance(group.get("indices"), list):
+            continue
+        indices: list[int] = []
+        for idx in group["indices"]:
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                continue
+            if 0 <= idx < item_count and idx not in used:
+                used.add(idx)
+                indices.append(idx)
+        if indices:
+            plan.append((str(group.get("topic_zh") or "").strip(), indices))
+
+    if not plan:
+        return None
+
+    plan.extend(("", [idx]) for idx in range(item_count) if idx not in used)
+    plan.sort(key=lambda g: min(g[1]))
+    return plan
+
+
 @dataclass
 class SummaryResult:
     relevant: bool
@@ -91,6 +150,11 @@ class BaseSummarizer(abc.ABC):
     @abc.abstractmethod
     def summarize(self, title: str, raw_summary: str, source_name: str) -> SummaryResult | None:
         """Returns None if the call or parsing failed; caller should skip this item without aborting the run."""
+
+    def group_topics(self, entries: list[tuple[str, str]]) -> list[tuple[str, list[int]]] | None:
+        """Cluster (title_zh, summary_zh) entries by topic. Returns [(topic_zh, [indices])], or None
+        if grouping is unsupported or failed; the caller then falls back to an ungrouped digest."""
+        return None
 
 
 class GeminiSummarizer(BaseSummarizer):
@@ -108,35 +172,55 @@ class GeminiSummarizer(BaseSummarizer):
         )
         self._model = model
 
-    def summarize(self, title: str, raw_summary: str, source_name: str) -> SummaryResult | None:
-        prompt = _build_user_prompt(title, raw_summary, source_name)
-
+    def _generate_json_text(self, system_prompt: str, prompt: str, label: str) -> str | None:
+        """One JSON-mode LLM call with retries and backoff. Returns the raw response text, or None
+        if every attempt failed."""
         for attempt in range(1, _MAX_RETRIES + 1):
             try:
                 response = self._client.models.generate_content(
                     model=self._model,
                     contents=prompt,
                     config=self._types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
+                        system_instruction=system_prompt,
                         response_mime_type="application/json",
                     ),
                 )
-                data = safe_parse_json(response.text or "")
-                if data is None:
-                    return None
-                return SummaryResult(
-                    relevant=bool(data.get("relevant", False)),
-                    title_zh=str(data.get("title_zh", "")),
-                    summary_zh=str(data.get("summary_zh", "")),
-                )
+                return response.text or ""
             except Exception:
                 if attempt >= _MAX_RETRIES:
-                    logger.warning("LLM call failed (retried %d times), skipping item: %s", attempt, title, exc_info=True)
+                    logger.warning("LLM call failed (retried %d times), giving up: %s", attempt, label, exc_info=True)
                     return None
                 backoff = _BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
-                logger.warning("LLM call failed, retrying in %.1fs (attempt %d): %s", backoff, attempt, title)
+                logger.warning("LLM call failed, retrying in %.1fs (attempt %d): %s", backoff, attempt, label)
                 time.sleep(backoff)
         return None
+
+    def summarize(self, title: str, raw_summary: str, source_name: str) -> SummaryResult | None:
+        text = self._generate_json_text(SYSTEM_PROMPT, _build_user_prompt(title, raw_summary, source_name), title)
+        if text is None:
+            return None
+        data = safe_parse_json(text)
+        if data is None:
+            return None
+        return SummaryResult(
+            relevant=bool(data.get("relevant", False)),
+            title_zh=str(data.get("title_zh", "")),
+            summary_zh=str(data.get("summary_zh", "")),
+        )
+
+    def group_topics(self, entries: list[tuple[str, str]]) -> list[tuple[str, list[int]]] | None:
+        text = self._generate_json_text(GROUPING_SYSTEM_PROMPT, _build_grouping_prompt(entries), "topic grouping")
+        if text is None:
+            return None
+        try:
+            data = json.loads(_strip_code_fence(text))
+        except (json.JSONDecodeError, TypeError):
+            logger.warning("Grouping response could not be parsed as JSON: %r", text)
+            return None
+        plan = normalize_group_plan(data, len(entries))
+        if plan is None:
+            logger.warning("Grouping response had no usable groups: %r", text)
+        return plan
 
 
 def get_summarizer() -> BaseSummarizer:

@@ -56,6 +56,7 @@ def _emit_partial_failure_warning(
     article_fetch_failed_count: int,
     llm_failed_count: int,
     llm_judged_count: int,
+    grouping_failed: bool,
 ) -> None:
     """Surface partial failures as a GitHub Actions warning annotation.
 
@@ -70,8 +71,31 @@ def _emit_partial_failure_warning(
         problems.append(f"{article_fetch_failed_count} article page(s) could not be fetched")
     if llm_failed_count:
         problems.append(f"{llm_failed_count}/{llm_judged_count} LLM call(s) failed")
+    if grouping_failed:
+        problems.append("topic grouping failed (digest pushed ungrouped)")
     if problems:
         print(f"::warning title=UBI news pipeline partial failures::{'; '.join(problems)}", flush=True)
+
+
+def _build_groups(summarizer: summarize.BaseSummarizer, push_items: list[slack.PushItem]) -> tuple[list[slack.PushGroup], bool]:
+    """Cluster the day's items by topic. Returns the groups and whether grouping failed.
+
+    Grouping is a readability nicety, so any failure falls back to the plain ungrouped digest
+    rather than blocking the push."""
+    if len(push_items) < 2:
+        return slack.singleton_groups(push_items), False
+
+    plan = summarizer.group_topics([(item.title_zh, item.summary_zh) for item in push_items])
+    if plan is None:
+        logger.warning("Topic grouping failed; pushing the digest ungrouped")
+        return slack.singleton_groups(push_items), True
+
+    groups = [
+        slack.PushGroup(topic_zh=topic, items=[push_items[i] for i in indices])
+        for topic, indices in plan
+    ]
+    logger.info("Grouped %d item(s) into %d topic(s)", len(push_items), len(groups))
+    return groups, False
 
 
 def run() -> int:
@@ -142,6 +166,7 @@ def run() -> int:
     judged_count = 0
     failed_count = 0
     article_fetch_failed_count = 0
+    grouping_failed = False
 
     for url_hash, item in candidates:
         # An unresolved news.google.com link serves Google's own page, whose date metadata is
@@ -192,7 +217,8 @@ def run() -> int:
         exit_code = 1
 
     if push_items:
-        succeeded = slack.post_news_items(webhook_url, push_items)
+        groups, grouping_failed = _build_groups(summarizer, push_items)
+        succeeded = slack.post_news_items(webhook_url, groups)
         logger.info("Successfully pushed %d / %d item(s)", len(succeeded), len(push_items))
         if len(succeeded) < len(push_items):
             exit_code = 1
@@ -220,6 +246,7 @@ def run() -> int:
         article_fetch_failed_count=article_fetch_failed_count,
         llm_failed_count=failed_count,
         llm_judged_count=judged_count,
+        grouping_failed=grouping_failed,
     )
 
     return exit_code
